@@ -9,6 +9,8 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn as nn
+import torch.utils.checkpoint as torch_checkpoint
 import torch.nn.functional as F
 from PIL import Image, UnidentifiedImageError
 import subprocess
@@ -61,37 +63,181 @@ def get_device(requested_device: str) -> torch.device:
         return torch.device("cpu")
 
 
-def load_models(device: torch.device, use_fp16: bool, use_lora: bool, inference_res: int, progress_callback=None):
-    base_model_name = "depth-anything/Depth-Anything-V2-Large-hf"
-    lora_model_name = "igzi/depth-anything-v2-large-lora-booster"
-    
-    if progress_callback: progress_callback("Loading processor...")
-    logging.info(f"Loading processor: {base_model_name} at {inference_res}px")
-    processor = AutoImageProcessor.from_pretrained(
-        base_model_name,
-        size={"height": inference_res, "width": inference_res},
-    )
+class Metric3DProcessor:
+    """
+    Preprocessor for Metric3D that follows the official pipeline:
+    - Preserves aspect ratio (no squishing)
+    - Resizes to fit within the target input_size
+    - Pads with ImageNet mean values to reach exact input dimensions
+    - Stores padding info for un-padding the depth output
+    """
+    # Official Metric3D ViT input size (height, width)
+    INPUT_SIZE = (616, 1064)
+    MEAN = np.array([123.675, 116.28, 103.53], dtype=np.float32)
+    STD = np.array([58.395, 57.12, 57.375], dtype=np.float32)
 
-    if progress_callback: progress_callback("Loading base model...")
-    logging.info(f"Loading base model: {base_model_name}")
+    def __init__(self, inference_res):
+        self.inference_res = inference_res
+        self.pad_info = None
+
+    def __call__(self, images, return_tensors="pt"):
+        img_np = np.array(images).astype(np.float32)  # H, W, 3
+        h, w = img_np.shape[:2]
+        input_h, input_w = self.INPUT_SIZE
+
+        # Aspect-ratio-preserving resize to fit within input_size
+        scale = min(input_h / h, input_w / w)
+        new_h, new_w = int(h * scale), int(w * scale)
+        img_resized = np.array(
+            images.resize((new_w, new_h), Image.Resampling.BILINEAR)
+        ).astype(np.float32)
+
+        # Pad to exact input_size with mean pixel values
+        pad_h = input_h - new_h
+        pad_w = input_w - new_w
+        pad_h_half = pad_h // 2
+        pad_w_half = pad_w // 2
+        self.pad_info = [pad_h_half, pad_h - pad_h_half,
+                         pad_w_half, pad_w - pad_w_half]
+
+        img_padded = np.pad(
+            img_resized,
+            ((pad_h_half, pad_h - pad_h_half),
+             (pad_w_half, pad_w - pad_w_half),
+             (0, 0)),
+            mode='constant',
+            constant_values=0
+        )
+        # Fill padded regions with mean values
+        for c in range(3):
+            if pad_h_half > 0:
+                img_padded[:pad_h_half, :, c] = self.MEAN[c]
+            if self.pad_info[1] > 0:
+                img_padded[-self.pad_info[1]:, :, c] = self.MEAN[c]
+            if pad_w_half > 0:
+                img_padded[:, :pad_w_half, c] = self.MEAN[c]
+            if self.pad_info[3] > 0:
+                img_padded[:, -self.pad_info[3]:, c] = self.MEAN[c]
+
+        # Normalize
+        img_norm = (img_padded - self.MEAN) / self.STD
+        img_norm = np.transpose(img_norm, (2, 0, 1))
+        tensor = torch.from_numpy(img_norm).unsqueeze(0)
+        return {"pixel_values": tensor}
+
+class Metric3DWrapper(nn.Module):
+    def __init__(self, model, processor, use_fp16=False):
+        super().__init__()
+        self.model = model
+        self.processor = processor
+        self.use_fp16 = use_fp16
+    
+    @property
+    def dtype(self):
+        return torch.float16 if self.use_fp16 else torch.float32
+
+    def forward(self, pixel_values, **kwargs):
+        pixel_values = pixel_values.to(dtype=torch.float32)
+        device = pixel_values.device
+        with torch.amp.autocast(device_type=device.type, enabled=self.use_fp16):
+            pred_canonical, _, _ = self.model({"input": pixel_values})
+        # Metric3D returns [B, 1, H, W]; squeeze channel dim to match
+        # Depth Anything V2's output shape [B, H, W]
+        pred_canonical = pred_canonical.squeeze(1).float()
+
+        # Un-pad the depth output to remove padding artifacts
+        pad_info = self.processor.pad_info
+        if pad_info is not None:
+            top, bottom, left, right = pad_info
+            h, w = pred_canonical.shape[-2], pred_canonical.shape[-1]
+            bottom_idx = h - bottom if bottom > 0 else h
+            right_idx = w - right if right > 0 else w
+            pred_canonical = pred_canonical[..., top:bottom_idx, left:right_idx]
+
+        # Convert metric depth to disparity (1/depth) for visualization:
+        # - Metric3D outputs distance (close=small, far=large, sky clamped ~200)
+        # - Disparity gives close=bright, far=dark (standard depth map convention)
+        pred_canonical = 1.0 / pred_canonical.clamp(min=1e-6)
+        class Output:
+            def __init__(self, depth):
+                self.predicted_depth = depth
+        return Output(pred_canonical)
+        
+def enable_gradient_checkpointing(model):
+    try:
+        encoder = model.depth_model.encoder
+    except AttributeError:
+        encoder = model.base_model.model.depth_model.encoder
+
+    class _CheckpointedBlock(nn.Module):
+        def __init__(self, block):
+            super().__init__()
+            self.block = block
+        def forward(self, x):
+            return torch_checkpoint.checkpoint(self.block, x, use_reentrant=False)
+
+    for blk_group in encoder.blocks:
+        for key in list(blk_group._modules.keys()):
+            blk_group._modules[key] = _CheckpointedBlock(blk_group._modules[key])
+
+
+def load_models(model_type: str, device: torch.device, use_fp16: bool, use_lora: bool, inference_res: int, progress_callback=None):
     dtype = torch.float16 if use_fp16 and device.type != "cpu" else torch.float32
     
-    base = AutoModelForDepthEstimation.from_pretrained(
-        base_model_name,
-        torch_dtype=dtype,
-    )
+    if model_type == "Depth Anything V2":
+        base_model_name = "depth-anything/Depth-Anything-V2-Large-hf"
+        lora_model_name = "igzi/depth-anything-v2-large-lora-booster"
+        
+        if progress_callback: progress_callback("Loading processor...")
+        logging.info(f"Loading processor: {base_model_name} at {inference_res}px")
+        processor = AutoImageProcessor.from_pretrained(
+            base_model_name,
+            size={"height": inference_res, "width": inference_res},
+        )
 
-    if use_lora:
-        if progress_callback: progress_callback("Applying LoRA adapter...")
-        logging.info(f"Applying LoRA adapter: {lora_model_name}")
-        model = PeftModel.from_pretrained(base, lora_model_name)
-    else:
-        model = base
+        if progress_callback: progress_callback("Loading base model...")
+        logging.info(f"Loading base model: {base_model_name}")
+        
+        base = AutoModelForDepthEstimation.from_pretrained(
+            base_model_name,
+            torch_dtype=dtype,
+        )
+
+        if use_lora:
+            if progress_callback: progress_callback("Applying LoRA adapter...")
+            logging.info(f"Applying LoRA adapter: {lora_model_name}")
+            model = PeftModel.from_pretrained(base, lora_model_name)
+        else:
+            model = base
+        
+        model = model.to(device)
+        model.eval()
+        
+        return processor, model
+        
+    elif model_type == "Metric3D":
+        lora_model_name = "igzi/metric3d-vit-giant2-lora-booster"
+        
+        if progress_callback: progress_callback("Loading base model...")
+        logging.info("Loading base model: yvanyin/metric3d")
+        
+        model = torch.hub.load("yvanyin/metric3d", "metric3d_vit_giant2", pretrain=True, trust_repo=True)
+        
+        if use_lora:
+            if progress_callback: progress_callback("Applying LoRA adapter...")
+            logging.info(f"Applying LoRA adapter: {lora_model_name}")
+            enable_gradient_checkpointing(model)
+            model = PeftModel.from_pretrained(model, lora_model_name)
+        
+        model = model.to(device)
+        model.eval()
+        
+        processor = Metric3DProcessor(inference_res)
+        wrapper = Metric3DWrapper(model, processor, use_fp16=(dtype == torch.float16))
+        
+        return processor, wrapper
     
-    model = model.to(device)
-    model.eval()
-    
-    return processor, model
+    raise ValueError(f"Unknown model type: {model_type}")
 
 
 def process_image(image_path: Path, output_path: Path, processor, model, device: torch.device, colormap: str, dilation_iters: int = 0):
@@ -317,6 +463,7 @@ class DepthApp(tk.Tk):
                 
                 self.input_var.set(config.get("input_var", ""))
                 self.output_var.set(config.get("output_var", "output"))
+                self.model_type_var.set(config.get("model_type_var", "Depth Anything V2"))
                 self.device_var.set(config.get("device_var", "auto"))
                 self.colormap_var.set(config.get("colormap_var", "inferno"))
                 self.fp16_var.set(config.get("fp16_var", True))
@@ -335,6 +482,7 @@ class DepthApp(tk.Tk):
         config = {
             "input_var": self.input_var.get(),
             "output_var": self.output_var.get(),
+            "model_type_var": self.model_type_var.get(),
             "device_var": self.device_var.get(),
             "colormap_var": self.colormap_var.get(),
             "fp16_var": self.fp16_var.get(),
@@ -392,29 +540,34 @@ class DepthApp(tk.Tk):
         settings_frame = ttk.LabelFrame(self, text="Settings")
         settings_frame.pack(fill=tk.X, **pad_options)
         
-        ttk.Label(settings_frame, text="Device:").grid(row=0, column=0, sticky=tk.W, **pad_options)
+        ttk.Label(settings_frame, text="Model:").grid(row=0, column=0, sticky=tk.W, **pad_options)
+        self.model_type_var = tk.StringVar(value="Depth Anything V2")
+        model_cb = ttk.Combobox(settings_frame, textvariable=self.model_type_var, values=["Depth Anything V2", "Metric3D"], state="readonly", width=18)
+        model_cb.grid(row=0, column=1, sticky=tk.W, **pad_options)
+        
+        ttk.Label(settings_frame, text="Device:").grid(row=0, column=2, sticky=tk.W, **pad_options)
         self.device_var = tk.StringVar(value="auto")
         device_cb = ttk.Combobox(settings_frame, textvariable=self.device_var, values=["auto", "cpu", "cuda", "mps"], state="readonly", width=15)
-        device_cb.grid(row=0, column=1, sticky=tk.W, **pad_options)
+        device_cb.grid(row=0, column=3, sticky=tk.W, **pad_options)
         
-        ttk.Label(settings_frame, text="Colormap:").grid(row=0, column=2, sticky=tk.W, **pad_options)
+        ttk.Label(settings_frame, text="Colormap:").grid(row=0, column=4, sticky=tk.W, **pad_options)
         self.colormap_var = tk.StringVar(value="inferno")
         color_cb = ttk.Combobox(settings_frame, textvariable=self.colormap_var, values=["inferno", "magma", "plasma", "viridis", "gray", "turbo"], width=15)
-        color_cb.grid(row=0, column=3, sticky=tk.W, **pad_options)
+        color_cb.grid(row=0, column=5, sticky=tk.W, **pad_options)
         
         self.fp16_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(settings_frame, text="Use FP16", variable=self.fp16_var).grid(row=0, column=4, sticky=tk.W, **pad_options)
+        ttk.Checkbutton(settings_frame, text="Use FP16", variable=self.fp16_var).grid(row=1, column=0, sticky=tk.W, **pad_options)
         
         self.use_lora_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(settings_frame, text="Use LoRA Booster", variable=self.use_lora_var).grid(row=0, column=5, sticky=tk.W, **pad_options)
+        ttk.Checkbutton(settings_frame, text="Use LoRA Booster", variable=self.use_lora_var).grid(row=1, column=1, sticky=tk.W, **pad_options)
 
-        ttk.Label(settings_frame, text="Anti-Flicker (0=Off):").grid(row=1, column=0, sticky=tk.W, **pad_options)
+        ttk.Label(settings_frame, text="Anti-Flicker (0=Off):").grid(row=1, column=2, sticky=tk.W, **pad_options)
         self.anti_flicker_var = tk.DoubleVar(value=0.0)
-        ttk.Spinbox(settings_frame, from_=0.0, to=0.99, increment=0.05, textvariable=self.anti_flicker_var, width=10).grid(row=1, column=1, sticky=tk.W, **pad_options)
+        ttk.Spinbox(settings_frame, from_=0.0, to=0.99, increment=0.05, textvariable=self.anti_flicker_var, width=10).grid(row=1, column=3, sticky=tk.W, **pad_options)
 
-        ttk.Label(settings_frame, text="Lookahead Buffer:").grid(row=1, column=2, sticky=tk.W, **pad_options)
+        ttk.Label(settings_frame, text="Lookahead Buffer:").grid(row=1, column=4, sticky=tk.W, **pad_options)
         self.anti_flicker_lookahead_var = tk.IntVar(value=1)
-        ttk.Spinbox(settings_frame, from_=1, to=100, increment=1, textvariable=self.anti_flicker_lookahead_var, width=10).grid(row=1, column=3, sticky=tk.W, **pad_options)
+        ttk.Spinbox(settings_frame, from_=1, to=100, increment=1, textvariable=self.anti_flicker_lookahead_var, width=10).grid(row=1, column=5, sticky=tk.W, **pad_options)
 
         ttk.Label(settings_frame, text="Map Dilation:").grid(row=2, column=0, sticky=tk.W, **pad_options)
         self.dilation_var = tk.IntVar(value=0)
@@ -534,6 +687,7 @@ class DepthApp(tk.Tk):
         self.after(0, lambda: self.status_var.set("Loading models..."))
 
         processor, model = load_models(
+            model_type=self.model_type_var.get(),
             device=device,
             use_fp16=self.fp16_var.get(),
             use_lora=self.use_lora_var.get(),

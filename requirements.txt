@@ -1,4 +1,4 @@
---extra-index-url https://download.pytorch.org/whl/cu130
+--index-url https://download.pytorch.org/whl/cu128
 torch
 torchvision
 transformers
@@ -7,3 +7,4 @@ pillow
 numpy
 matplotlib
 opencv-python
+timm

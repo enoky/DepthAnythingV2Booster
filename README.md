@@ -17,7 +17,7 @@ Ensure you have Python 3.9+ installed.
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/enoky/DepthAnythingV2Booster.git
+   git clone https://github.com/YOUR_USERNAME/DepthAnythingV2Booster.git
    cd DepthAnythingV2Booster
    ```
 
@@ -25,7 +25,7 @@ Ensure you have Python 3.9+ installed.
    ```bash
    pip install -r requirements.txt
    ```
-   *Note: Ensure you have your desired version of PyTorch installed (e.g., CUDA 13.0). The `requirements.txt` points to `cu130` by default.*
+   *Note: Ensure you have your desired version of PyTorch installed (e.g., CUDA 12.1 or 11.8). The `requirements.txt` points to `cu130` by default.*
 
 3. **FFmpeg is required for video processing.**
    Make sure `ffmpeg` and `ffprobe` are installed and available in your system's PATH.
@@ -59,4 +59,3 @@ python app.py
 - `pillow`
 - `numpy`
 - `matplotlib`
-
